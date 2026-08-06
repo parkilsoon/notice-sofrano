@@ -1,4 +1,4 @@
-requests
+playwright
 beautifulsoup4
 python-dotenv
 python-telegram-bot

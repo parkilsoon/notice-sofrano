@@ -1,6 +1,9 @@
 # Environment variables (contains passwords - never commit this!)
 .env
 
+# Saved browser session (contains live login cookies - never commit this!)
+session_state.json
+
 # Python
 __pycache__/
 *.py[cod]

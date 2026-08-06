@@ -11,6 +11,7 @@ Runs daily on Linux via cron and sends a Telegram alert if you have not checked 
 | `.env.example` | Template for your credentials (copy to `.env`) |
 | `requirements.txt` | Python dependencies |
 | `.gitignore` | Ignores `.env` and other local files |
+| `session_state.json` | Saved login cookies (created at runtime, never commit) |
 
 ## Setup
 
@@ -22,7 +23,11 @@ cd notice-sofrano
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
+playwright install chromium     # one-time browser download (~115 MB)
 ```
+
+Login runs through a real Chromium browser, because the plain HTTP POST to
+`/exec/front/Member/login/` is now answered with `403`.
 
 ### 2. Configure .env
 
@@ -51,10 +56,40 @@ Add this line (replace USERNAME with your Linux username):
 
 ## How it works
 
-1. Logs in to sofrano.com with your credentials
-2. Checks the attendance calendar for today
-3. If not attended: sends a Telegram message with a direct link
-4. If already attended: exits silently
+1. Opens the attendance page in a headless Chromium browser, reusing the saved
+   session from `session_state.json` when there is one
+2. If that session is gone or expired, fills the real login form at
+   `/member/login.html` and submits it — the site's own JavaScript fills the
+   dynamic hidden fields (`checkoutToken`, ...) — then saves the new session
+3. Confirms it is really authenticated by looking for a logout link, not by
+   trusting the HTTP status code
+4. Reads today's cell in the calendar: an `<img>` whose `src` contains
+   `attendOn` means attended; anything else (no image, `attendOff`, ...) means
+   not attended
+5. If not attended: sends a Telegram message with a direct link
+6. If already attended: exits silently
+7. On any failure (HTTP 401/403, login rejected, calendar unreadable): logs the
+   reason and sends a separate Telegram error alert, exit code `1`
+
+### Options
+
+```bash
+python3 attend.py --fresh-login   # ignore the saved session and log in again
+python3 attend.py --headful       # show the browser window (debugging)
+python3 attend.py -v              # debug logging
+```
+
+Optional `.env` overrides: `SOFRANO_STATE_FILE` (session file path),
+`SOFRANO_HEADLESS=0` (always show the browser).
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| `could not start chromium` | `venv/bin/playwright install chromium` |
+| Missing system libraries | `sudo venv/bin/playwright install-deps chromium` |
+| `login rejected: ...` alert | Check `SOFRANO_ID` / `SOFRANO_PW` in `.env` |
+| `unrecognised stamp image` warning | The mall changed its calendar icons; check the logged `src` and update the matching in `parse_attendance()` |
 
 ## Telegram Bot Setup
 

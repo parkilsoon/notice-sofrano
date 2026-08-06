@@ -1,93 +1,326 @@
-import requests
+"""Sofrano Mall attendance checker.
+
+Logs in with a real browser (Playwright/Chromium) so that the site's own
+JavaScript fills the dynamic hidden fields of the login form, reads the
+attendance calendar, and sends a Telegram alert when today is not stamped yet.
+"""
+
+import argparse
+import asyncio
+import logging
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-import os
-import asyncio
-from datetime import datetime
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
 from telegram import Bot
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / '.env')
 
 SOFRANO_ID       = os.getenv('SOFRANO_ID')
 SOFRANO_PW       = os.getenv('SOFRANO_PW')
 TELEGRAM_TOKEN   = os.getenv('TELEGRAM_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 
-def login():
-    session = requests.Session()
-    session.headers.update({'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'})
-    login_data = {
-        'member_id': SOFRANO_ID,
-        'member_passwd': SOFRANO_PW,
-    }
-    res = session.post(
-        'https://sofrano.com/exec/front/Member/login/',
-        data=login_data,
-        allow_redirects=True
+# Saved cookies / localStorage, so we do not log in on every single run.
+STATE_FILE = Path(os.getenv('SOFRANO_STATE_FILE', BASE_DIR / 'session_state.json'))
+HEADLESS   = os.getenv('SOFRANO_HEADLESS', '1') not in ('0', 'false', 'False')
+
+LOGIN_URL  = 'https://sofrano.com/member/login.html'
+STAMP_URL  = 'https://sofrano.com/attend/stamp.html'
+USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36')
+NAV_TIMEOUT = 45_000  # ms
+
+# Signals that the browser is really authenticated, not just that a page loaded.
+LOGGED_IN_SELECTOR = ('a[href*="logout"], a[href*="Logout"], a[href*="LogOut"], '
+                      'a[href*="LOGOUT"]')
+
+ATTENDED     = 'attended'
+NOT_ATTENDED = 'not_attended'
+
+log = logging.getLogger('attend')
+
+
+class AttendanceError(Exception):
+    """Anything that stops us from reading a trustworthy attendance status."""
+
+
+# --------------------------------------------------------------------------- #
+# browser session
+# --------------------------------------------------------------------------- #
+
+def _new_context(browser):
+    """Build a browser context, reusing the saved session when there is one."""
+    options = dict(
+        user_agent=USER_AGENT,
+        locale='ko-KR',
+        timezone_id='Asia/Seoul',
+        viewport={'width': 1440, 'height': 900},
     )
-    print(f'[LOGIN] status: {res.status_code}')
-    return session
+    if STATE_FILE.exists():
+        log.info('reusing saved session: %s', STATE_FILE)
+        try:
+            context = browser.new_context(storage_state=str(STATE_FILE), **options)
+        except (PlaywrightError, ValueError, OSError) as exc:
+            # ValueError covers a truncated/corrupt JSON state file.
+            log.warning('saved session unreadable (%s), starting fresh', exc)
+            STATE_FILE.unlink(missing_ok=True)
+            context = browser.new_context(**options)
+    else:
+        log.info('no saved session, will log in')
+        context = browser.new_context(**options)
+
+    context.set_default_timeout(NAV_TIMEOUT)
+    # Trim the most obvious automation fingerprint.
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+    )
+    return context
 
 
-def check_attendance(session):
-    today = datetime.now()
-    url = f'https://sofrano.com/attend/stamp.html?year={today.year}&month={today.month}'
-    res = session.get(url)
-    soup = BeautifulSoup(res.text, 'html.parser')
+def _save_state(context):
+    try:
+        context.storage_state(path=str(STATE_FILE))
+        STATE_FILE.chmod(0o600)  # it holds live session cookies
+        log.info('session saved: %s', STATE_FILE)
+    except (PlaywrightError, OSError) as exc:
+        log.warning('could not save session: %s', exc)
 
-    today_day = str(today.day)
-    table = soup.find('table')
-    if not table:
-        print('[CHECK] table not found')
-        return 'unknown'
 
+def _goto(page, url):
+    """Navigate and fail loudly on 4xx/5xx instead of parsing an error page."""
+    try:
+        response = page.goto(url, wait_until='domcontentloaded', timeout=NAV_TIMEOUT)
+    except PlaywrightTimeoutError as exc:
+        raise AttendanceError(f'timeout while loading {url}') from exc
+    except PlaywrightError as exc:
+        raise AttendanceError(f'navigation failed for {url}: {exc}') from exc
+
+    status = response.status if response else 0
+    log.info('GET %s -> %s', url, status)
+    if status >= 400:
+        raise AttendanceError(f'HTTP {status} from {url}')
+    return response
+
+
+def _is_logged_in(page):
+    return page.locator(LOGGED_IN_SELECTOR).count() > 0
+
+
+def _login(page, dialogs):
+    """Fill and submit the real login form, then verify we are authenticated."""
+    log.info('logging in as %s', SOFRANO_ID)
+    _goto(page, LOGIN_URL)
+
+    page.fill('#member_id', SOFRANO_ID)
+    page.fill('#member_passwd', SOFRANO_PW)
+
+    # Drop alerts raised while getting here (the attendance page pops
+    # "로그인 후 이용하세요." when logged out) so only login errors remain.
+    dialogs.clear()
+
+    # The button calls MemberAction.login(), which is what fills checkoutToken
+    # and the other dynamic hidden fields before submitting.
+    try:
+        with page.expect_navigation(wait_until='domcontentloaded', timeout=NAV_TIMEOUT):
+            page.click('a.loginBtn')
+    except PlaywrightTimeoutError as exc:
+        detail = ' / '.join(dialogs) if dialogs else 'no navigation after submit'
+        raise AttendanceError(f'login form did not submit: {detail}') from exc
+
+    if dialogs:
+        raise AttendanceError('login rejected: ' + ' / '.join(dialogs))
+
+    log.info('login submitted, landed on %s', page.url)
+
+
+def fetch_calendar_html(now):
+    """Return the attendance page HTML for an authenticated session."""
+    stamp_url = f'{STAMP_URL}?year={now.year}&month={now.month}'
+    dialogs = []
+
+    with sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(
+                headless=HEADLESS,
+                args=['--disable-blink-features=AutomationControlled',
+                      '--disable-dev-shm-usage'],
+            )
+        except PlaywrightError as exc:
+            raise AttendanceError(
+                f'could not start chromium ({exc}). '
+                'Run: venv/bin/playwright install chromium'
+            ) from exc
+
+        try:
+            context = _new_context(browser)
+            page = context.new_page()
+            page.on('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+
+            _goto(page, stamp_url)
+
+            if not _is_logged_in(page):
+                if STATE_FILE.exists():
+                    log.info('saved session is no longer valid, logging in again')
+                _login(page, dialogs)
+                _goto(page, stamp_url)
+                if not _is_logged_in(page):
+                    detail = ' / '.join(dialogs) if dialogs else 'no logout link on page'
+                    raise AttendanceError(f'still not authenticated after login ({detail})')
+
+            log.info('authenticated')
+            _save_state(context)
+            return page.content()
+        finally:
+            browser.close()
+
+
+# --------------------------------------------------------------------------- #
+# parsing
+# --------------------------------------------------------------------------- #
+
+def _find_day_cell(table, day):
+    """Return the calendar <td> whose leading number is `day`."""
     for td in table.find_all('td'):
-        text = td.get_text(strip=True)
-        if text == today_day or text.startswith(today_day + ' '):
-            img = td.find('img')
-            if img:
-                alt = img.get('alt', '')
-                print(f'[CHECK] day {today_day} alt={alt}')
-                if alt == '' or 'Off' in img.get('src','') or 'attendOff' in img.get('src',''):
-                    return 'not_attended'
-                else:
-                    return 'attended'
-
-    print(f'[CHECK] day {today_day} not found in table')
-    return 'unknown'
+        match = re.match(r'\s*(\d{1,2})\b', td.get_text(' ', strip=True))
+        if match and int(match.group(1)) == day:
+            return td
+    return None
 
 
-async def send_telegram(message):
+def parse_attendance(html, now):
+    """Classify today's calendar cell as attended / not_attended."""
+    soup = BeautifulSoup(html, 'html.parser')
+    table = soup.select_one('table.xans-attend-calendar') or soup.find('table')
+    if table is None:
+        raise AttendanceError('attendance calendar table not found')
+
+    cell = _find_day_cell(table, now.day)
+    if cell is None:
+        raise AttendanceError(f'day {now.day} not found in the calendar table')
+
+    img = cell.find('img')
+    if img is None:
+        log.info('day %d: no stamp image -> not attended', now.day)
+        return NOT_ATTENDED
+
+    src = img.get('src', '')
+    alt = img.get('alt', '')
+    log.info('day %d: img src=%s alt=%s', now.day, src, alt)
+
+    # Normalise so attendOn / attend_on / ATTEND-ON all match.
+    normalised = re.sub(r'[^a-z0-9]', '', src.lower())
+    if 'attendon' in normalised:
+        return ATTENDED
+    if 'attendoff' in normalised:
+        return NOT_ATTENDED
+
+    # Unrecognised image: fall back to the alt text so a skin change does not
+    # turn into a daily false alarm, and make the surprise visible in the log.
+    log.warning('unrecognised stamp image for day %d (src=%s alt=%s)', now.day, src, alt)
+    if '출석' in alt and '미출석' not in alt:
+        return ATTENDED
+    return NOT_ATTENDED
+
+
+# --------------------------------------------------------------------------- #
+# telegram
+# --------------------------------------------------------------------------- #
+
+async def _send(message):
     bot = Bot(token=TELEGRAM_TOKEN)
     await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=message)
-    print('[TELEGRAM] sent')
+
+
+def notify(message):
+    try:
+        asyncio.run(_send(message))
+        log.info('telegram sent')
+    except Exception as exc:  # noqa: BLE001 - never let the notifier kill the run
+        log.error('telegram send failed: %s', exc)
+
+
+# --------------------------------------------------------------------------- #
+# entry point
+# --------------------------------------------------------------------------- #
+
+def _setup_logging(verbose):
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format='[%(asctime)s] [%(levelname)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+        stream=sys.stdout,
+    )
+    # The telegram client logs the bot token in its request URLs at INFO level.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
 
 
 def main():
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    print(f'[{now}] sofrano attend check start...')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--headful', action='store_true',
+                        help='show the browser window (debugging)')
+    parser.add_argument('--fresh-login', action='store_true',
+                        help='ignore the saved session and log in again')
+    parser.add_argument('-v', '--verbose', action='store_true')
+    args = parser.parse_args()
 
-    session = login()
-    status = check_attendance(session)
-    today_str = datetime.now().strftime('%Y-%m-%d')
+    _setup_logging(args.verbose)
 
-    if status == 'not_attended':
-        message = (
-            f'[{today_str}]\n'
-            'Sofrano attendance check not done!\n'
-            'https://sofrano.com/attend/stamp.html'
-        )
-        asyncio.run(send_telegram(message))
-    elif status == 'attended':
-        print('[DONE] already attended. no alert.')
-    else:
-        message = (
-            f'[{today_str}]\n'
-            'Could not verify sofrano attendance.\n'
-            'Please check: https://sofrano.com/attend/stamp.html'
-        )
-        asyncio.run(send_telegram(message))
+    global HEADLESS
+    if args.headful:
+        HEADLESS = False
+    if args.fresh_login and STATE_FILE.exists():
+        STATE_FILE.unlink()
+        log.info('discarded saved session (--fresh-login)')
+
+    missing = [name for name, value in (
+        ('SOFRANO_ID', SOFRANO_ID), ('SOFRANO_PW', SOFRANO_PW),
+        ('TELEGRAM_TOKEN', TELEGRAM_TOKEN), ('TELEGRAM_CHAT_ID', TELEGRAM_CHAT_ID),
+    ) if not value]
+    if missing:
+        log.error('missing .env values: %s', ', '.join(missing))
+        return 2
+
+    now = datetime.now()
+    today_str = now.strftime('%Y-%m-%d')
+    log.info('sofrano attend check start')
+
+    try:
+        status = parse_attendance(fetch_calendar_html(now), now)
+    except AttendanceError as exc:
+        log.error('check failed: %s', exc)
+        notify(f'[{today_str}]\n'
+               f'Sofrano attendance check FAILED.\n'
+               f'{exc}\n'
+               f'{STAMP_URL}')
+        return 1
+    except Exception as exc:  # noqa: BLE001 - report, do not die silently in cron
+        log.exception('unexpected error')
+        notify(f'[{today_str}]\n'
+               f'Sofrano attendance check crashed.\n'
+               f'{type(exc).__name__}: {exc}\n'
+               f'{STAMP_URL}')
+        return 1
+
+    if status == ATTENDED:
+        log.info('already attended, no alert')
+        return 0
+
+    log.info('not attended yet, sending alert')
+    notify(f'[{today_str}]\n'
+           f'Sofrano attendance check not done!\n'
+           f'{STAMP_URL}')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
