@@ -39,6 +39,10 @@ STAMP_URL  = 'https://sofrano.com/attend/stamp.html'
 USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36')
 NAV_TIMEOUT = 45_000  # ms
+NAV_RETRIES = 3
+
+# Playwright's wording when our goto() is killed by the page's own redirect.
+INTERRUPTED_NAV = re.compile('interrupted by another navigation', re.IGNORECASE)
 
 # Signals that the browser is really authenticated, not just that a page loaded.
 LOGGED_IN_SELECTOR = ('a[href*="logout"], a[href*="Logout"], a[href*="LogOut"], '
@@ -96,24 +100,58 @@ def _save_state(context):
         log.warning('could not save session: %s', exc)
 
 
-def _goto(page, url):
-    """Navigate and fail loudly on 4xx/5xx instead of parsing an error page."""
-    try:
-        response = page.goto(url, wait_until='domcontentloaded', timeout=NAV_TIMEOUT)
-    except PlaywrightTimeoutError as exc:
-        raise AttendanceError(f'timeout while loading {url}') from exc
-    except PlaywrightError as exc:
-        raise AttendanceError(f'navigation failed for {url}: {exc}') from exc
+def _new_page(context, dialogs):
+    """A page that records and dismisses the site's alert() popups."""
+    page = context.new_page()
+    page.on('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+    return page
 
-    status = response.status if response else 0
-    log.info('GET %s -> %s', url, status)
-    if status >= 400:
-        raise AttendanceError(f'HTTP {status} from {url}')
-    return response
+
+def _goto(page, url, attempts=NAV_RETRIES):
+    """Navigate and fail loudly on 4xx/5xx instead of parsing an error page.
+
+    The mall answers a rejected session with its own redirect chain
+    (/exec/front/Member/logout?err_code=... -> /), which keeps running after
+    domcontentloaded. A navigation started while that is in flight is killed
+    with "interrupted by another navigation", so wait it out and retry.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            response = page.goto(url, wait_until='domcontentloaded',
+                                 timeout=NAV_TIMEOUT)
+        except PlaywrightTimeoutError as exc:
+            raise AttendanceError(f'timeout while loading {url}') from exc
+        except PlaywrightError as exc:
+            if attempt < attempts and INTERRUPTED_NAV.search(str(exc)):
+                log.info('navigation to %s interrupted by the page\'s own '
+                         'redirect, retrying (%d/%d)', url, attempt, attempts)
+                _settle(page)
+                continue
+            raise AttendanceError(f'navigation failed for {url}: {exc}') from exc
+
+        status = response.status if response else 0
+        log.info('GET %s -> %s', url, status)
+        if status >= 400:
+            raise AttendanceError(f'HTTP {status} from {url}')
+        return response
+
+
+def _settle(page):
+    """Let any in-flight redirect chain finish before touching the page again."""
+    for state in ('domcontentloaded', 'load'):
+        try:
+            page.wait_for_load_state(state, timeout=NAV_TIMEOUT)
+        except (PlaywrightTimeoutError, PlaywrightError) as exc:
+            log.debug('wait_for_load_state(%s) failed: %s', state, exc)
 
 
 def _is_logged_in(page):
-    return page.locator(LOGGED_IN_SELECTOR).count() > 0
+    try:
+        return page.locator(LOGGED_IN_SELECTOR).count() > 0
+    except PlaywrightError as exc:
+        # Raised when the page is mid-redirect, which means logged out anyway.
+        log.debug('login check failed (%s), treating as logged out', exc)
+        return False
 
 
 def _login(page, dialogs):
@@ -163,14 +201,21 @@ def fetch_calendar_html(now):
 
         try:
             context = _new_context(browser)
-            page = context.new_page()
-            page.on('dialog', lambda d: (dialogs.append(d.message), d.dismiss()))
+            page = _new_page(context, dialogs)
 
             _goto(page, stamp_url)
 
             if not _is_logged_in(page):
                 if STATE_FILE.exists():
-                    log.info('saved session is no longer valid, logging in again')
+                    # The server has already started tearing this session down;
+                    # logging in on top of it races its redirects, so throw the
+                    # whole context away and start from clean cookies.
+                    log.info('saved session rejected (landed on %s), '
+                             'discarding it and logging in again', page.url)
+                    STATE_FILE.unlink(missing_ok=True)
+                    context.close()
+                    context = _new_context(browser)
+                    page = _new_page(context, dialogs)
                 _login(page, dialogs)
                 _goto(page, stamp_url)
                 if not _is_logged_in(page):

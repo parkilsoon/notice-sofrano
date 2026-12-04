@@ -89,6 +89,7 @@ Optional `.env` overrides: `SOFRANO_STATE_FILE` (session file path),
 | `could not start chromium` | `venv/bin/playwright install chromium` |
 | Missing system libraries | `sudo venv/bin/playwright install-deps chromium` |
 | `login rejected: ...` alert | Check `SOFRANO_ID` / `SOFRANO_PW` in `.env` |
+| `navigation ... interrupted by another navigation` | Fixed: a rejected saved session is now discarded and the login runs in a clean browser context |
 | `unrecognised stamp image` warning | The mall changed its calendar icons; check the logged `src` and update the matching in `parse_attendance()` |
 
 ## Telegram Bot Setup
