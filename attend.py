@@ -154,31 +154,75 @@ def _is_logged_in(page):
         return False
 
 
-def _login(page, dialogs):
-    """Fill and submit the real login form, then verify we are authenticated."""
-    log.info('logging in as %s', SOFRANO_ID)
-    _goto(page, LOGIN_URL)
+def _fill_credentials(page):
+    """Fill the login form and confirm the values actually stuck.
 
-    page.fill('#member_id', SOFRANO_ID)
-    page.fill('#member_passwd', SOFRANO_PW)
+    The login page's own scripts can still reset or re-render the form after
+    domcontentloaded; a value wiped that way submits an empty ID and the site
+    answers with "아이디 항목은 필수 입력값입니다." instead of navigating.
+    """
+    _settle(page)
+    for attempt in range(1, NAV_RETRIES + 1):
+        page.fill('#member_id', SOFRANO_ID)
+        page.fill('#member_passwd', SOFRANO_PW)
+        page.wait_for_timeout(300)  # give a late form reset a chance to show
+        if (page.input_value('#member_id') == SOFRANO_ID
+                and page.input_value('#member_passwd') == SOFRANO_PW):
+            return
+        log.info('login form was reset after filling, refilling (%d/%d)',
+                 attempt, NAV_RETRIES)
+        _settle(page)
+    raise AttendanceError('login form keeps clearing the filled credentials')
 
-    # Drop alerts raised while getting here (the attendance page pops
-    # "로그인 후 이용하세요." when logged out) so only login errors remain.
-    dialogs.clear()
 
+def _submit_login(page, dialogs):
+    """Click login and wait for either a navigation or an alert() popup.
+
+    Returns None on navigation, or the alert text when the site refused the
+    form (no navigation will follow, so there is no point waiting it out).
+    """
+    start_url = page.url
     # The button calls MemberAction.login(), which is what fills checkoutToken
     # and the other dynamic hidden fields before submitting.
-    try:
-        with page.expect_navigation(wait_until='domcontentloaded', timeout=NAV_TIMEOUT):
-            page.click('a.loginBtn')
-    except PlaywrightTimeoutError as exc:
-        detail = ' / '.join(dialogs) if dialogs else 'no navigation after submit'
-        raise AttendanceError(f'login form did not submit: {detail}') from exc
+    page.click('a.loginBtn', no_wait_after=True)
 
-    if dialogs:
-        raise AttendanceError('login rejected: ' + ' / '.join(dialogs))
+    deadline = NAV_TIMEOUT / 1000
+    waited = 0.0
+    while waited < deadline:
+        if dialogs:
+            return ' / '.join(dialogs)
+        if page.url != start_url:
+            _settle(page)
+            return None
+        page.wait_for_timeout(250)
+        waited += 0.25
+    raise AttendanceError('login form did not submit: no navigation after submit')
 
-    log.info('login submitted, landed on %s', page.url)
+
+def _login(page, dialogs, attempts=2):
+    """Fill and submit the real login form, then verify we are authenticated."""
+    log.info('logging in as %s', SOFRANO_ID)
+    for attempt in range(1, attempts + 1):
+        _goto(page, LOGIN_URL)
+        _fill_credentials(page)
+
+        # Drop alerts raised while getting here (the attendance page pops
+        # "로그인 후 이용하세요." when logged out) so only login errors remain.
+        dialogs.clear()
+
+        alert = _submit_login(page, dialogs)
+        if alert is None:
+            log.info('login submitted, landed on %s', page.url)
+            return
+
+        # "필수 입력값" means the form went out empty: a page-side race, not
+        # bad credentials, so reload the login page and try once more.
+        if '필수' in alert and attempt < attempts:
+            log.warning('login form submitted empty (%s), retrying (%d/%d)',
+                        alert, attempt, attempts)
+            dialogs.clear()
+            continue
+        raise AttendanceError(f'login rejected: {alert}')
 
 
 def fetch_calendar_html(now):
